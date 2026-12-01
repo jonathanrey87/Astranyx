@@ -634,7 +634,7 @@ class IsolatedPluginRunner:
         if not readiness["ready"]:
             raise PluginError(f"isolation backend unavailable: {readiness['reason']}")
         with _verified_plugin_snapshot(manifest, root) as execution_root:
-                command, invocation = self.build_command(manifest, execution_root, inputs or [], output)
+            command, invocation = self.build_command(manifest, execution_root, inputs or [], output)
             command = self._limited_command(command, manifest)
             try:
                 request = json.dumps(
