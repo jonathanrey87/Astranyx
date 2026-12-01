@@ -631,7 +631,10 @@ def _verified_plugin_snapshot(manifest: PluginManifest, plugin_root: Path):
                 staged.unlink()
             staged_fd = os.open(
                 staged,
-                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                os.O_CREAT
+                | os.O_EXCL
+                | os.O_WRONLY
+                | getattr(os, "O_BINARY", 0),
                 0o600,
             )
             try:
