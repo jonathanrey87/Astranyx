@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import tempfile
 from contextlib import contextmanager, nullcontext
@@ -154,6 +155,13 @@ class PluginManifest:
         except TypeError as exc:
             raise PluginError("plugin manifest fields are missing or invalid") from exc
         entrypoint = root / manifest.entrypoint
+        parent = root
+        for component in Path(manifest.entrypoint).parts[:-1]:
+            parent = parent / component
+            if parent.is_symlink():
+                raise PluginError(
+                    "plugin entrypoint parent directories must not be symlinks"
+                )
         try:
             entrypoint.resolve().relative_to(root)
         except ValueError as exc:
@@ -424,6 +432,254 @@ def sign_manifest(
     return PluginManifest.load(root)[0]
 
 
+def _copy_plugin_tree_no_follow(source: Path, destination: Path) -> None:
+    """Copy regular plugin files without following source symlinks.
+
+    On POSIX, directory descriptors anchor every lookup so a concurrent
+    rename or symlink substitution cannot redirect traversal outside the
+    opened plugin tree. Symlinks and special files are rejected.
+    """
+    if os.name == "nt":
+        # Hold opened directory/file handles without FILE_SHARE_WRITE or
+        # FILE_SHARE_DELETE. OPEN_REPARSE_POINT inspects the link itself
+        # rather than following it, closing the lstat/open substitution gap.
+        try:
+            import win32con
+            import win32file
+        except ImportError as exc:
+            raise PluginError("safe Windows plugin snapshots require pywin32") from exc
+
+        open_flags = 0x00200000  # FILE_FLAG_OPEN_REPARSE_POINT
+        backup_flag = 0x02000000  # FILE_FLAG_BACKUP_SEMANTICS
+
+        def open_windows_path(path: Path, *, directory: bool):
+            access = win32con.GENERIC_READ | 0x0080  # FILE_READ_ATTRIBUTES
+            flags = open_flags | (backup_flag if directory else 0)
+            try:
+                handle = win32file.CreateFile(
+                    str(path),
+                    access,
+                    win32con.FILE_SHARE_READ,
+                    None,
+                    win32con.OPEN_EXISTING,
+                    flags,
+                    None,
+                )
+                info = win32file.GetFileInformationByHandle(handle)
+                attributes = info[0]
+                if attributes & 0x400:  # FILE_ATTRIBUTE_REPARSE_POINT
+                    handle.Close()
+                    raise PluginError("plugin tree must not contain reparse points")
+                if directory and not attributes & 0x10:
+                    handle.Close()
+                    raise PluginError("plugin tree contains a non-directory parent")
+                if not directory and attributes & 0x10:
+                    handle.Close()
+                    raise PluginError("plugin tree contains an unexpected directory")
+                return handle
+            except PluginError:
+                raise
+            except Exception as exc:
+                raise PluginError(
+                    "unable to open plugin source without following reparse points"
+                ) from exc
+
+        def copy_windows(source_dir: Path, destination_dir: Path) -> None:
+            directory_handle = open_windows_path(source_dir, directory=True)
+            try:
+                try:
+                    entries = [entry.name for entry in os.scandir(source_dir)]
+                except OSError as exc:
+                    raise PluginError(
+                        "unable to inspect plugin source tree safely"
+                    ) from exc
+                for name in entries:
+                    source_path = source_dir / name
+                    target_path = destination_dir / name
+                    try:
+                        attributes = source_path.stat(
+                            follow_symlinks=False
+                        ).st_file_attributes
+                    except OSError as exc:
+                        raise PluginError(
+                            "plugin source changed during snapshot"
+                        ) from exc
+                    if attributes & 0x400:
+                        raise PluginError("plugin tree must not contain reparse points")
+                    if attributes & 0x10:
+                        target_path.mkdir()
+                        copy_windows(source_path, target_path)
+                        continue
+                    file_handle = open_windows_path(source_path, directory=False)
+                    try:
+                        chunks = []
+                        while True:
+                            _, data = win32file.ReadFile(file_handle, 1024 * 1024)
+                            if not data:
+                                break
+                            chunks.append(data)
+                        content = b"".join(chunks)
+                    except Exception as exc:
+                        raise PluginError("unable to read plugin file safely") from exc
+                    finally:
+                        file_handle.Close()
+                    target_fd = os.open(
+                        target_path,
+                        os.O_CREAT
+                        | os.O_EXCL
+                        | os.O_WRONLY
+                        | getattr(os, "O_BINARY", 0),
+                        0o600,
+                    )
+                    try:
+                        view = memoryview(content)
+                        while view:
+                            written = os.write(target_fd, view)
+                            if written <= 0:
+                                raise PluginError("snapshot write made no progress")
+                            view = view[written:]
+                    finally:
+                        os.close(target_fd)
+            finally:
+                directory_handle.Close()
+
+        copy_windows(source, destination)
+        return
+
+    directory_flags = (
+        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        root_fd = os.open(source, directory_flags)
+    except OSError as exc:
+        raise PluginError(
+            "plugin root must be a regular non-symlink directory"
+        ) from exc
+
+    def copy_directory(source_fd: int, target_dir: Path) -> None:
+        try:
+            with os.scandir(source_fd) as entries:
+                names = [entry.name for entry in entries]
+            for name in names:
+                try:
+                    info = os.stat(name, dir_fd=source_fd, follow_symlinks=False)
+                    if stat.S_ISLNK(info.st_mode):
+                        raise PluginError("plugin tree must not contain symlinks")
+                    target = target_dir / name
+                    if stat.S_ISDIR(info.st_mode):
+                        child_fd = os.open(name, directory_flags, dir_fd=source_fd)
+                        try:
+                            opened = os.fstat(child_fd)
+                            if not stat.S_ISDIR(opened.st_mode):
+                                raise PluginError(
+                                    "plugin directory changed during snapshot"
+                                )
+                            target.mkdir()
+                            copy_directory(child_fd, target)
+                        finally:
+                            os.close(child_fd)
+                    elif stat.S_ISREG(info.st_mode):
+                        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                        file_fd = os.open(name, flags, dir_fd=source_fd)
+                        try:
+                            opened = os.fstat(file_fd)
+                            if not stat.S_ISREG(opened.st_mode):
+                                raise PluginError("plugin file changed during snapshot")
+                            with os.fdopen(file_fd, "rb", closefd=False) as stream:
+                                content = stream.read()
+                        finally:
+                            os.close(file_fd)
+                        target_fd = os.open(
+                            target,
+                            os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                            0o600,
+                        )
+                        try:
+                            view = memoryview(content)
+                            while view:
+                                written = os.write(target_fd, view)
+                                if written <= 0:
+                                    raise PluginError("snapshot write made no progress")
+                                view = view[written:]
+                        finally:
+                            os.close(target_fd)
+                    else:
+                        raise PluginError(
+                            "plugin tree contains an unsupported file type"
+                        )
+                except PluginError:
+                    raise
+                except OSError as exc:
+                    raise PluginError(
+                        "plugin source changed or could not be copied safely"
+                    ) from exc
+        except OSError as exc:
+            raise PluginError("unable to enumerate plugin source safely") from exc
+
+    try:
+        copy_directory(root_fd, destination)
+    finally:
+        os.close(root_fd)
+
+
+@contextmanager
+def _verified_plugin_snapshot(manifest: PluginManifest, plugin_root: Path):
+    """Stage a private plugin tree and execute the exact verified entrypoint."""
+    source = plugin_root / manifest.entrypoint
+    try:
+        if source.is_symlink():
+            raise PluginError("plugin entrypoint must not be a symlink")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(source, flags)
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode):
+                raise PluginError("plugin entrypoint must be a regular file")
+            with os.fdopen(descriptor, "rb", closefd=False) as stream:
+                content = stream.read()
+        finally:
+            os.close(descriptor)
+    except PluginError:
+        raise
+    except OSError as exc:
+        raise PluginError("unable to open plugin entrypoint safely") from exc
+
+    if hashlib.sha256(content).hexdigest() != manifest.entrypoint_sha256:
+        raise PluginError("plugin entrypoint changed after manifest validation")
+
+    with tempfile.TemporaryDirectory(prefix="astranyx-plugin-") as temporary:
+        snapshot = Path(temporary) / "plugin"
+        try:
+            snapshot.mkdir(mode=0o700)
+            _copy_plugin_tree_no_follow(plugin_root, snapshot)
+            staged = snapshot / manifest.entrypoint
+            # Recreate rather than rewrite the copied file: source permissions
+            # may be read-only, and the snapshot must end with a fixed mode.
+            if staged.exists() or staged.is_symlink():
+                staged.unlink()
+            staged_fd = os.open(
+                staged,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0),
+                0o600,
+            )
+            try:
+                view = memoryview(content)
+                while view:
+                    written = os.write(staged_fd, view)
+                    if written <= 0:
+                        raise PluginError("verified entrypoint write made no progress")
+                    view = view[written:]
+                os.fsync(staged_fd)
+            finally:
+                os.close(staged_fd)
+            os.chmod(staged, 0o500)
+        except PluginError:
+            raise
+        except (OSError, shutil.Error) as exc:
+            raise PluginError("unable to create verified plugin snapshot") from exc
+        yield snapshot
+
+
 class IsolatedPluginRunner:
     """Run a validated plugin only when a network namespace is enforceable."""
 
@@ -572,53 +828,67 @@ class IsolatedPluginRunner:
         readiness = self.doctor()
         if not readiness["ready"]:
             raise PluginError(f"isolation backend unavailable: {readiness['reason']}")
-        command, invocation = self.build_command(manifest, root, inputs or [], output)
-        command = self._limited_command(command, manifest)
-        try:
-            request = json.dumps(
-                {**invocation, "parameters": parameters or {}}, separators=(",", ":")
-            ).encode()
-        except (TypeError, ValueError) as exc:
-            raise PluginError("plugin parameters must be JSON-serializable") from exc
-        if len(request) > 1_048_576:
-            raise PluginError("plugin invocation exceeds 1 MiB")
-        with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
-            try:
-                process = subprocess.Popen(
-                    command,
-                    stdin=subprocess.PIPE,
-                    stdout=stdout,
-                    stderr=stderr,
-                    env={},
-                )
-                process.communicate(request, timeout=manifest.timeout_seconds)
-            except subprocess.TimeoutExpired as exc:
-                process.kill()
-                process.wait()
-                raise PluginError("plugin execution timed out") from exc
-            except OSError as exc:
-                raise PluginError(f"unable to start isolated plugin: {exc}") from exc
-            stdout.seek(0, os.SEEK_END)
-            stdout_size = stdout.tell()
-            stderr.seek(0, os.SEEK_END)
-            stderr_size = stderr.tell()
-            if (
-                stdout_size > manifest.max_output_bytes
-                or stderr_size > manifest.max_output_bytes
-            ):
-                raise PluginError("plugin output exceeded its declared limit")
-            stdout.seek(0)
-            stderr.seek(0)
-            output_text = stdout.read().decode("utf-8", errors="replace")
-            error_text = stderr.read().decode("utf-8", errors="replace")
-        if process.returncode != 0:
-            raise PluginError(
-                f"plugin exited with status {process.returncode}: {error_text[:1000]}"
+        with _verified_plugin_snapshot(manifest, root) as execution_root:
+            command, invocation = self.build_command(
+                manifest, execution_root, inputs or [], output
             )
-        try:
-            result = json.loads(output_text)
-        except json.JSONDecodeError as exc:
-            raise PluginError("plugin stdout must contain one JSON document") from exc
-        if not isinstance(result, dict):
-            raise PluginError("plugin result must be a JSON object")
-        return {"plugin": manifest.name, "version": manifest.version, "result": result}
+            command = self._limited_command(command, manifest)
+            try:
+                request = json.dumps(
+                    {**invocation, "parameters": parameters or {}},
+                    separators=(",", ":"),
+                ).encode()
+            except (TypeError, ValueError) as exc:
+                raise PluginError(
+                    "plugin parameters must be JSON-serializable"
+                ) from exc
+            if len(request) > 1_048_576:
+                raise PluginError("plugin invocation exceeds 1 MiB")
+            with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+                try:
+                    process = subprocess.Popen(
+                        command,
+                        stdin=subprocess.PIPE,
+                        stdout=stdout,
+                        stderr=stderr,
+                        env={},
+                    )
+                    process.communicate(request, timeout=manifest.timeout_seconds)
+                except subprocess.TimeoutExpired as exc:
+                    process.kill()
+                    process.wait()
+                    raise PluginError("plugin execution timed out") from exc
+                except OSError as exc:
+                    raise PluginError(
+                        f"unable to start isolated plugin: {exc}"
+                    ) from exc
+                stdout.seek(0, os.SEEK_END)
+                stdout_size = stdout.tell()
+                stderr.seek(0, os.SEEK_END)
+                stderr_size = stderr.tell()
+                if (
+                    stdout_size > manifest.max_output_bytes
+                    or stderr_size > manifest.max_output_bytes
+                ):
+                    raise PluginError("plugin output exceeded its declared limit")
+                stdout.seek(0)
+                stderr.seek(0)
+                output_text = stdout.read().decode("utf-8", errors="replace")
+                error_text = stderr.read().decode("utf-8", errors="replace")
+            if process.returncode != 0:
+                raise PluginError(
+                    f"plugin exited with status {process.returncode}: {error_text[:1000]}"
+                )
+            try:
+                result = json.loads(output_text)
+            except json.JSONDecodeError as exc:
+                raise PluginError(
+                    "plugin stdout must contain one JSON document"
+                ) from exc
+            if not isinstance(result, dict):
+                raise PluginError("plugin result must be a JSON object")
+            return {
+                "plugin": manifest.name,
+                "version": manifest.version,
+                "result": result,
+            }

@@ -90,6 +90,27 @@ def test_manifest_validates_entrypoint_digest_and_capabilities(tmp_path):
         PluginManifest.load(root)
 
 
+def test_manifest_rejects_symlinked_entrypoint_parent(tmp_path):
+    root = write_plugin(tmp_path)
+    source_dir = root / "src"
+    source_dir.mkdir()
+    (root / "main.py").rename(source_dir / "main.py")
+    alias = root / "alias"
+    try:
+        alias.symlink_to(source_dir, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("directory symlink creation is unavailable")
+
+    document = json.loads((root / "plugin.json").read_text())
+    document["entrypoint"] = "alias/main.py"
+    (root / "plugin.json").write_text(json.dumps(document))
+
+    with pytest.raises(
+        PluginError, match="entrypoint parent directories must not be symlinks"
+    ):
+        PluginManifest.load(root)
+
+
 @pytest.mark.parametrize(
     "overrides,message",
     [
@@ -371,3 +392,105 @@ def test_windows_signing_uses_validated_key_after_directory_swap(tmp_path, monke
     signed = sign_manifest(plugin, original_private, "publisher")
     assert attempts == ["blocked"]
     verify_signature(signed, original_keyring)
+
+
+def test_verified_plugin_snapshot_executes_hashed_entrypoint_bytes(tmp_path):
+    from astranyx.plugin_runtime.isolation import _verified_plugin_snapshot
+
+    root = write_plugin(tmp_path)
+    manifest, plugin_root = PluginManifest.load(root)
+    expected = (root / manifest.entrypoint).read_bytes()
+
+    with _verified_plugin_snapshot(manifest, plugin_root) as snapshot:
+        staged = snapshot / manifest.entrypoint
+        assert staged.read_bytes() == expected
+        assert (
+            hashlib.sha256(staged.read_bytes()).hexdigest()
+            == manifest.entrypoint_sha256
+        )
+        # Mutating the source after staging cannot change the staged code.
+        (root / manifest.entrypoint).write_text("raise RuntimeError('swapped')")
+        assert staged.read_bytes() == expected
+
+
+def test_verified_plugin_snapshot_rejects_entrypoint_swap_before_staging(tmp_path):
+    from astranyx.plugin_runtime.isolation import _verified_plugin_snapshot
+
+    root = write_plugin(tmp_path)
+    manifest, plugin_root = PluginManifest.load(root)
+    (root / manifest.entrypoint).write_text("print('attacker')")
+    with (
+        pytest.raises(PluginError, match="changed after manifest validation"),
+        _verified_plugin_snapshot(manifest, plugin_root),
+    ):
+        pytest.fail("unverified entrypoint snapshot must not be yielded")
+
+
+def test_verified_plugin_snapshot_rejects_symlinked_entrypoint(tmp_path):
+    from astranyx.plugin_runtime.isolation import _verified_plugin_snapshot
+
+    root = write_plugin(tmp_path)
+    manifest, plugin_root = PluginManifest.load(root)
+    source = root / manifest.entrypoint
+    replacement = tmp_path / "replacement.py"
+    replacement.write_bytes(source.read_bytes())
+    source.unlink()
+    try:
+        source.symlink_to(replacement)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation is unavailable")
+    with (
+        pytest.raises(PluginError, match="symlink"),
+        _verified_plugin_snapshot(manifest, plugin_root),
+    ):
+        pytest.fail("symlinked entrypoint must not be staged")
+
+
+def test_verified_plugin_snapshot_accepts_read_only_entrypoint(tmp_path):
+    from astranyx.plugin_runtime.isolation import _verified_plugin_snapshot
+
+    root = write_plugin(tmp_path)
+    manifest, plugin_root = PluginManifest.load(root)
+    source = root / manifest.entrypoint
+    source.chmod(0o444)
+
+    with _verified_plugin_snapshot(manifest, plugin_root) as snapshot:
+        staged = snapshot / manifest.entrypoint
+        assert staged.read_bytes() == source.read_bytes()
+        if os.name == "nt":
+            # Windows exposes read-only state but does not preserve POSIX execute bits.
+            assert staged.stat().st_mode & 0o222 == 0
+        else:
+            assert staged.stat().st_mode & 0o777 == 0o500
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX openat/O_NOFOLLOW race regression")
+def test_verified_plugin_snapshot_rejects_auxiliary_symlink_swap(tmp_path, monkeypatch):
+    import importlib
+
+    isolation = importlib.import_module("astranyx.plugin_runtime.isolation")
+    from astranyx.plugin_runtime.isolation import _verified_plugin_snapshot
+
+    root = write_plugin(tmp_path)
+    manifest, plugin_root = PluginManifest.load(root)
+    auxiliary = root / "auxiliary.txt"
+    auxiliary.write_text("ordinary plugin data")
+    outside = tmp_path / "host-secret.txt"
+    outside.write_text("host-only secret")
+    real_open = os.open
+    swapped = []
+
+    def replace_auxiliary_before_open(path, flags, *args, **kwargs):
+        if path == "auxiliary.txt" and kwargs.get("dir_fd") is not None:
+            auxiliary.unlink()
+            auxiliary.symlink_to(outside)
+            swapped.append(True)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(isolation.os, "open", replace_auxiliary_before_open)
+    with (
+        pytest.raises(PluginError, match="changed or could not be copied safely"),
+        _verified_plugin_snapshot(manifest, plugin_root),
+    ):
+        pytest.fail("snapshot must reject an auxiliary-file symlink swap")
+    assert swapped == [True]
