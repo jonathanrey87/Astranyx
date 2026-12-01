@@ -155,6 +155,13 @@ class PluginManifest:
         except TypeError as exc:
             raise PluginError("plugin manifest fields are missing or invalid") from exc
         entrypoint = root / manifest.entrypoint
+        parent = root
+        for component in Path(manifest.entrypoint).parts[:-1]:
+            parent = parent / component
+            if parent.is_symlink():
+                raise PluginError(
+                    "plugin entrypoint parent directories must not be symlinks"
+                )
         try:
             entrypoint.resolve().relative_to(root)
         except ValueError as exc:
