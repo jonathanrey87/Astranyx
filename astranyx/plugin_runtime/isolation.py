@@ -473,7 +473,9 @@ def _copy_plugin_tree_no_follow(source: Path, destination: Path) -> None:
             except PluginError:
                 raise
             except Exception as exc:
-                raise PluginError("unable to open plugin source without following reparse points") from exc
+                raise PluginError(
+                    "unable to open plugin source without following reparse points"
+                ) from exc
 
         def copy_windows(source_dir: Path, destination_dir: Path) -> None:
             directory_handle = open_windows_path(source_dir, directory=True)
@@ -481,14 +483,20 @@ def _copy_plugin_tree_no_follow(source: Path, destination: Path) -> None:
                 try:
                     entries = [entry.name for entry in os.scandir(source_dir)]
                 except OSError as exc:
-                    raise PluginError("unable to inspect plugin source tree safely") from exc
+                    raise PluginError(
+                        "unable to inspect plugin source tree safely"
+                    ) from exc
                 for name in entries:
                     source_path = source_dir / name
                     target_path = destination_dir / name
                     try:
-                        attributes = source_path.stat(follow_symlinks=False).st_file_attributes
+                        attributes = source_path.stat(
+                            follow_symlinks=False
+                        ).st_file_attributes
                     except OSError as exc:
-                        raise PluginError("plugin source changed during snapshot") from exc
+                        raise PluginError(
+                            "plugin source changed during snapshot"
+                        ) from exc
                     if attributes & 0x400:
                         raise PluginError("plugin tree must not contain reparse points")
                     if attributes & 0x10:
@@ -510,7 +518,10 @@ def _copy_plugin_tree_no_follow(source: Path, destination: Path) -> None:
                         file_handle.Close()
                     target_fd = os.open(
                         target_path,
-                        os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0),
+                        os.O_CREAT
+                        | os.O_EXCL
+                        | os.O_WRONLY
+                        | getattr(os, "O_BINARY", 0),
                         0o600,
                     )
                     try:
@@ -528,11 +539,17 @@ def _copy_plugin_tree_no_follow(source: Path, destination: Path) -> None:
         copy_windows(source, destination)
         return
 
-    directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    directory_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
     try:
         root_fd = os.open(source, directory_flags)
     except OSError as exc:
-        raise PluginError("plugin root must be a regular non-symlink directory") from exc
+        raise PluginError(
+            "plugin root must be a regular non-symlink directory"
+        ) from exc
 
     def copy_directory(source_fd: int, target_dir: Path) -> None:
         try:
@@ -549,7 +566,9 @@ def _copy_plugin_tree_no_follow(source: Path, destination: Path) -> None:
                         try:
                             opened = os.fstat(child_fd)
                             if not stat.S_ISDIR(opened.st_mode):
-                                raise PluginError("plugin directory changed during snapshot")
+                                raise PluginError(
+                                    "plugin directory changed during snapshot"
+                                )
                             target.mkdir()
                             copy_directory(child_fd, target)
                         finally:
@@ -580,11 +599,15 @@ def _copy_plugin_tree_no_follow(source: Path, destination: Path) -> None:
                         finally:
                             os.close(target_fd)
                     else:
-                        raise PluginError("plugin tree contains an unsupported file type")
+                        raise PluginError(
+                            "plugin tree contains an unsupported file type"
+                        )
                 except PluginError:
                     raise
                 except OSError as exc:
-                    raise PluginError("plugin source changed or could not be copied safely") from exc
+                    raise PluginError(
+                        "plugin source changed or could not be copied safely"
+                    ) from exc
         except OSError as exc:
             raise PluginError("unable to enumerate plugin source safely") from exc
 
