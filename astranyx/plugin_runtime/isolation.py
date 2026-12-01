@@ -468,9 +468,9 @@ def _verified_plugin_snapshot(
             current = snapshot
             for component in relative_parent.parts:
                 current = current / component
-                if current.is_symlink() or (current.exists() and not current.is_dir()):
-                    current.unlink()
-                    current.mkdir()
+                if current.is_symlink() or (
+                    current.exists() and not current.is_dir()
+                ):
                     current.unlink()
                     current.mkdir()
                 elif not current.exists():
@@ -633,7 +633,9 @@ class IsolatedPluginRunner:
         if not readiness["ready"]:
             raise PluginError(f"isolation backend unavailable: {readiness['reason']}")
         with _verified_plugin_snapshot(manifest, root) as execution_root:
-            command, invocation = self.build_command(manifest, execution_root, inputs or [], output)
+            command, invocation = self.build_command(
+                manifest, execution_root, inputs or [], output
+            )
             command = self._limited_command(command, manifest)
             try:
                 request = json.dumps(
@@ -682,4 +684,8 @@ class IsolatedPluginRunner:
                 raise PluginError("plugin stdout must contain one JSON document") from exc
             if not isinstance(result, dict):
                 raise PluginError("plugin result must be a JSON object")
-            return {"plugin": manifest.name, "version": manifest.version, "result": result}
+            return {
+                "plugin": manifest.name,
+                "version": manifest.version,
+                "result": result,
+            }
