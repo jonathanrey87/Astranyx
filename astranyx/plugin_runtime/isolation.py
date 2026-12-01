@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import tempfile
 from contextlib import contextmanager, nullcontext
@@ -422,6 +423,66 @@ def sign_manifest(
         os.close(descriptor)
     os.replace(temporary_path, manifest_path)
     return PluginManifest.load(root)[0]
+
+
+@contextmanager
+def _verified_plugin_snapshot(
+    manifest: PluginManifest, plugin_root: Path
+):
+    """Stage a private plugin tree whose entrypoint matches the signed digest.
+
+    The source entrypoint is read once from an opened file handle. The exact
+    bytes hashed are written into a private snapshot and that snapshot—not the
+    mutable source tree—is mounted for execution.
+    """
+    source = plugin_root / manifest.entrypoint
+    try:
+        if source.is_symlink():
+            raise PluginError("plugin entrypoint must not be a symlink")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(source, flags)
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode):
+                raise PluginError("plugin entrypoint must be a regular file")
+            with os.fdopen(descriptor, "rb", closefd=False) as stream:
+                content = stream.read()
+        finally:
+            os.close(descriptor)
+    except PluginError:
+        raise
+    except OSError as exc:
+        raise PluginError("unable to open plugin entrypoint safely") from exc
+
+    if hashlib.sha256(content).hexdigest() != manifest.entrypoint_sha256:
+        raise PluginError("plugin entrypoint changed after manifest validation")
+
+    with tempfile.TemporaryDirectory(prefix="astranyx-plugin-") as temporary:
+        snapshot = Path(temporary) / "plugin"
+        try:
+            shutil.copytree(plugin_root, snapshot, symlinks=True)
+            staged = snapshot / manifest.entrypoint
+            # Do not permit copied symlinked parent components to redirect the
+            # verified entrypoint outside the private snapshot.
+            relative_parent = Path(manifest.entrypoint).parent
+            current = snapshot
+            for component in relative_parent.parts:
+                current = current / component
+                if current.is_symlink():
+                    current.unlink()
+                    current.mkdir()
+                elif current.exists() and not current.is_dir():
+                    current.unlink()
+                    current.mkdir()
+                elif not current.exists():
+                    current.mkdir()
+            if staged.is_symlink():
+                staged.unlink()
+            staged.write_bytes(content)
+            os.chmod(staged, 0o500)
+        except (OSError, shutil.Error) as exc:
+            raise PluginError("unable to create verified plugin snapshot") from exc
+        yield snapshot
 
 
 class IsolatedPluginRunner:
