@@ -383,7 +383,10 @@ def test_verified_plugin_snapshot_executes_hashed_entrypoint_bytes(tmp_path):
     with _verified_plugin_snapshot(manifest, plugin_root) as snapshot:
         staged = snapshot / manifest.entrypoint
         assert staged.read_bytes() == expected
-        assert hashlib.sha256(staged.read_bytes()).hexdigest() == manifest.entrypoint_sha256
+        assert (
+            hashlib.sha256(staged.read_bytes()).hexdigest()
+            == manifest.entrypoint_sha256
+        )
         # Mutating the source after staging cannot change the staged code.
         (root / manifest.entrypoint).write_text("raise RuntimeError('swapped')")
         assert staged.read_bytes() == expected
