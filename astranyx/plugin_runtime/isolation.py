@@ -426,9 +426,7 @@ def sign_manifest(
 
 
 @contextmanager
-def _verified_plugin_snapshot(
-    manifest: PluginManifest, plugin_root: Path
-):
+def _verified_plugin_snapshot(manifest: PluginManifest, plugin_root: Path):
     """Stage a private plugin tree whose entrypoint matches the signed digest.
 
     The source entrypoint is read once from an opened file handle. The exact
@@ -639,10 +637,13 @@ class IsolatedPluginRunner:
             command = self._limited_command(command, manifest)
             try:
                 request = json.dumps(
-                    {**invocation, "parameters": parameters or {}}, separators=(",", ":")
+                    {**invocation, "parameters": parameters or {}},
+                    separators=(",", ":"),
                 ).encode()
             except (TypeError, ValueError) as exc:
-                raise PluginError("plugin parameters must be JSON-serializable") from exc
+                raise PluginError(
+                    "plugin parameters must be JSON-serializable"
+                ) from exc
             if len(request) > 1_048_576:
                 raise PluginError("plugin invocation exceeds 1 MiB")
             with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
@@ -660,7 +661,9 @@ class IsolatedPluginRunner:
                     process.wait()
                     raise PluginError("plugin execution timed out") from exc
                 except OSError as exc:
-                    raise PluginError(f"unable to start isolated plugin: {exc}") from exc
+                    raise PluginError(
+                        f"unable to start isolated plugin: {exc}"
+                    ) from exc
                 stdout.seek(0, os.SEEK_END)
                 stdout_size = stdout.tell()
                 stderr.seek(0, os.SEEK_END)
@@ -681,7 +684,9 @@ class IsolatedPluginRunner:
             try:
                 result = json.loads(output_text)
             except json.JSONDecodeError as exc:
-                raise PluginError("plugin stdout must contain one JSON document") from exc
+                raise PluginError(
+                    "plugin stdout must contain one JSON document"
+                ) from exc
             if not isinstance(result, dict):
                 raise PluginError("plugin result must be a JSON object")
             return {
