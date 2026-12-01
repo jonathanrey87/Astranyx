@@ -423,3 +423,48 @@ def test_verified_plugin_snapshot_rejects_symlinked_entrypoint(tmp_path):
         _verified_plugin_snapshot(manifest, plugin_root),
     ):
         pytest.fail("symlinked entrypoint must not be staged")
+
+
+def test_verified_plugin_snapshot_accepts_read_only_entrypoint(tmp_path):
+    from astranyx.plugin_runtime.isolation import _verified_plugin_snapshot
+
+    root = write_plugin(tmp_path)
+    manifest, plugin_root = PluginManifest.load(root)
+    source = root / manifest.entrypoint
+    source.chmod(0o444)
+
+    with _verified_plugin_snapshot(manifest, plugin_root) as snapshot:
+        staged = snapshot / manifest.entrypoint
+        assert staged.read_bytes() == source.read_bytes()
+        assert staged.stat().st_mode & 0o777 == 0o500
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX openat/O_NOFOLLOW race regression")
+def test_verified_plugin_snapshot_rejects_auxiliary_symlink_swap(tmp_path, monkeypatch):
+    import errno
+    import importlib
+
+    isolation = importlib.import_module("astranyx.plugin_runtime.isolation")
+    from astranyx.plugin_runtime.isolation import _verified_plugin_snapshot
+
+    root = write_plugin(tmp_path)
+    manifest, plugin_root = PluginManifest.load(root)
+    auxiliary = root / "auxiliary.txt"
+    auxiliary.write_text("ordinary plugin data")
+    outside = tmp_path / "host-secret.txt"
+    outside.write_text("host-only secret")
+    real_open = os.open
+    swapped = []
+
+    def replace_auxiliary_before_open(path, flags, *args, **kwargs):
+        if path == "auxiliary.txt" and kwargs.get("dir_fd") is not None:
+            auxiliary.unlink()
+            auxiliary.symlink_to(outside)
+            swapped.append(True)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(isolation.os, "open", replace_auxiliary_before_open)
+    with pytest.raises(PluginError, match="changed or could not be copied safely"):
+        with _verified_plugin_snapshot(manifest, plugin_root):
+            pytest.fail("snapshot must reject an auxiliary-file symlink swap")
+    assert swapped == [True]
