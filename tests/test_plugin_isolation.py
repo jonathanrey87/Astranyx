@@ -90,6 +90,27 @@ def test_manifest_validates_entrypoint_digest_and_capabilities(tmp_path):
         PluginManifest.load(root)
 
 
+def test_manifest_rejects_symlinked_entrypoint_parent(tmp_path):
+    root = write_plugin(tmp_path)
+    source_dir = root / "src"
+    source_dir.mkdir()
+    (root / "main.py").rename(source_dir / "main.py")
+    alias = root / "alias"
+    try:
+        alias.symlink_to(source_dir, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("directory symlink creation is unavailable")
+
+    document = json.loads((root / "plugin.json").read_text())
+    document["entrypoint"] = "alias/main.py"
+    (root / "plugin.json").write_text(json.dumps(document))
+
+    with pytest.raises(
+        PluginError, match="entrypoint parent directories must not be symlinks"
+    ):
+        PluginManifest.load(root)
+
+
 @pytest.mark.parametrize(
     "overrides,message",
     [
