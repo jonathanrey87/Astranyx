@@ -441,7 +441,6 @@ def test_verified_plugin_snapshot_accepts_read_only_entrypoint(tmp_path):
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX openat/O_NOFOLLOW race regression")
 def test_verified_plugin_snapshot_rejects_auxiliary_symlink_swap(tmp_path, monkeypatch):
-    import errno
     import importlib
 
     isolation = importlib.import_module("astranyx.plugin_runtime.isolation")
@@ -464,7 +463,9 @@ def test_verified_plugin_snapshot_rejects_auxiliary_symlink_swap(tmp_path, monke
         return real_open(path, flags, *args, **kwargs)
 
     monkeypatch.setattr(isolation.os, "open", replace_auxiliary_before_open)
-    with pytest.raises(PluginError, match="changed or could not be copied safely"):
-        with _verified_plugin_snapshot(manifest, plugin_root):
-            pytest.fail("snapshot must reject an auxiliary-file symlink swap")
+    with (
+        pytest.raises(PluginError, match="changed or could not be copied safely"),
+        _verified_plugin_snapshot(manifest, plugin_root),
+    ):
+        pytest.fail("snapshot must reject an auxiliary-file symlink swap")
     assert swapped == [True]
