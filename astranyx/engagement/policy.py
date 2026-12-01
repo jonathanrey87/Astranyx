@@ -181,6 +181,12 @@ class EngagementPolicy:
         ):
             raise PolicyError("allowed_resolved_networks must be a list of strings")
 
+        boolean_fields = ("allow_state_changing", "allow_non_global_addresses")
+        for key in boolean_fields:
+            value = data.get(key, False)
+            if type(value) is not bool:
+                raise PolicyError(f"{key} must be a JSON boolean")
+
         return cls(
             engagement_id=str(data.get("engagement_id", "")),
             authorization_reference=str(data.get("authorization_reference", "")),
@@ -188,12 +194,10 @@ class EngagementPolicy:
             exclusions=rules("exclusions"),
             mode=str(data.get("mode", "passive")),
             allowed_methods=tuple(data.get("allowed_methods", SAFE_METHODS)),
-            allow_state_changing=bool(data.get("allow_state_changing", False)),
+            allow_state_changing=data.get("allow_state_changing", False),
             max_requests_per_second=float(data.get("max_requests_per_second", 1.0)),
             user_agent=str(data.get("user_agent", "")),
-            allow_non_global_addresses=bool(
-                data.get("allow_non_global_addresses", False)
-            ),
+            allow_non_global_addresses=data.get("allow_non_global_addresses", False),
             allowed_resolved_networks=tuple(raw_networks),
             starts_at=_parse_time(data.get("starts_at")),
             expires_at=_parse_time(data.get("expires_at")),

@@ -110,3 +110,34 @@ def test_resolution_policy_denies_private_by_default_and_allows_explicit_cidr():
     assert internal.authorize_resolved_address(
         "https://admin.wickr.com/", "10.1.2.3"
     ).allowed
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("allow_state_changing", "false"),
+        ("allow_state_changing", "true"),
+        ("allow_state_changing", 0),
+        ("allow_state_changing", 1),
+        ("allow_state_changing", None),
+        ("allow_non_global_addresses", "false"),
+        ("allow_non_global_addresses", "true"),
+        ("allow_non_global_addresses", 0),
+        ("allow_non_global_addresses", 1),
+        ("allow_non_global_addresses", None),
+    ],
+)
+def test_policy_boolean_flags_reject_non_boolean_json_values(field, value):
+    with pytest.raises(PolicyError, match="must be a JSON boolean"):
+        policy(**{field: value})
+
+
+def test_policy_boolean_flags_accept_explicit_json_booleans():
+    engagement = policy(
+        mode="active_validation",
+        allowed_methods=["GET", "POST"],
+        allow_state_changing=True,
+        allow_non_global_addresses=True,
+    )
+    assert engagement.allow_state_changing is True
+    assert engagement.allow_non_global_addresses is True
