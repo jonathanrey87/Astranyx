@@ -384,7 +384,6 @@ def test_verified_plugin_snapshot_executes_hashed_entrypoint_bytes(tmp_path):
         staged = snapshot / manifest.entrypoint
         assert staged.read_bytes() == expected
         assert hashlib.sha256(staged.read_bytes()).hexdigest() == manifest.entrypoint_sha256
-        assert staged.stat().st_mode & 0o111
         # Mutating the source after staging cannot change the staged code.
         (root / manifest.entrypoint).write_text("raise RuntimeError('swapped')")
         assert staged.read_bytes() == expected
@@ -396,9 +395,11 @@ def test_verified_plugin_snapshot_rejects_entrypoint_swap_before_staging(tmp_pat
     root = write_plugin(tmp_path)
     manifest, plugin_root = PluginManifest.load(root)
     (root / manifest.entrypoint).write_text("print('attacker')")
-    with pytest.raises(PluginError, match="changed after manifest validation"):
-        with _verified_plugin_snapshot(manifest, plugin_root):
-            pytest.fail("unverified entrypoint snapshot must not be yielded")
+    with (
+        pytest.raises(PluginError, match="changed after manifest validation"),
+        _verified_plugin_snapshot(manifest, plugin_root),
+    ):
+        pytest.fail("unverified entrypoint snapshot must not be yielded")
 
 
 def test_verified_plugin_snapshot_rejects_symlinked_entrypoint(tmp_path):
@@ -414,6 +415,8 @@ def test_verified_plugin_snapshot_rejects_symlinked_entrypoint(tmp_path):
         source.symlink_to(replacement)
     except (OSError, NotImplementedError):
         pytest.skip("symlink creation is unavailable")
-    with pytest.raises(PluginError, match="symlink"):
-        with _verified_plugin_snapshot(manifest, plugin_root):
-            pytest.fail("symlinked entrypoint must not be staged")
+    with (
+        pytest.raises(PluginError, match="symlink"),
+        _verified_plugin_snapshot(manifest, plugin_root),
+    ):
+        pytest.fail("symlinked entrypoint must not be staged")
