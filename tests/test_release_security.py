@@ -93,6 +93,7 @@ REQUIRED_CI_JOBS = (
     "scenario",
     [
         "valid",
+        "partial-rerun",
         "missing-run",
         "pull-request",
         "wrong-branch",
@@ -131,7 +132,12 @@ def test_ci_release_gate(monkeypatch, scenario):
         for name in REQUIRED_CI_JOBS
     ]
 
-    if scenario == "missing-run":
+    if scenario == "partial-rerun":
+        run["run_attempt"] = 2
+        for job in jobs:
+            job["run_attempt"] = 1
+        jobs[0]["run_attempt"] = 2
+    elif scenario == "missing-run":
         runs.clear()
     elif scenario == "pull-request":
         run["event"] = "pull_request"
@@ -172,7 +178,7 @@ def test_ci_release_gate(monkeypatch, scenario):
             return json.dumps({"workflow_runs": runs})
 
         if endpoint == (
-            f"repos/{repo}/actions/runs/123" "/attempts/1/jobs?per_page=100"
+            f"repos/{repo}/actions/runs/123" "/jobs?filter=latest&per_page=100"
         ):
             return json.dumps({"jobs": jobs})
 
@@ -184,7 +190,7 @@ def test_ci_release_gate(monkeypatch, scenario):
     script = extract_scripts("PY_GATE")[0]
     code = compile(script, str(WORKFLOW), "exec")
 
-    if scenario == "valid":
+    if scenario in ("valid", "partial-rerun"):
         execute_workflow_script(code)
     elif scenario == "api-failure":
         with pytest.raises(subprocess.CalledProcessError):

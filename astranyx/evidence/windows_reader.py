@@ -20,7 +20,6 @@ if os.name != "nt":
 OBJ_CASE_INSENSITIVE = 0x00000040
 OBJ_DONT_REPARSE = 0x00001000
 FILE_READ_DATA = 0x0001
-FILE_LIST_DIRECTORY = 0x0001
 FILE_READ_ATTRIBUTES = 0x0080
 SYNCHRONIZE = 0x00100000
 FILE_SHARE_READ = 0x00000001
@@ -138,11 +137,7 @@ def _open_nt(
         | FILE_OPEN_REPARSE_POINT
         | (FILE_DIRECTORY_FILE if directory else FILE_NON_DIRECTORY_FILE)
     )
-    access = (
-        (FILE_LIST_DIRECTORY if directory else FILE_READ_DATA)
-        | FILE_READ_ATTRIBUTES
-        | SYNCHRONIZE
-    )
+    access = (0 if directory else FILE_READ_DATA) | FILE_READ_ATTRIBUTES | SYNCHRONIZE
     status = _NtCreateFile(
         ctypes.byref(result),
         access,

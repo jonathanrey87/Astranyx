@@ -78,3 +78,27 @@ def test_closes_handles_after_failed_traversal(tmp_path, monkeypatch):
 
     assert opened
     assert closed == list(reversed(opened))
+
+
+def test_directory_open_does_not_request_list_access(tmp_path, monkeypatch):
+    from astranyx.evidence import windows_reader as reader
+
+    requested = []
+    original = reader._NtCreateFile
+
+    def tracked_open(*args):
+        requested.append((args[1], args[8]))
+        return original(*args)
+
+    monkeypatch.setattr(reader, "_NtCreateFile", tracked_open)
+    (tmp_path / "proof.txt").write_bytes(b"verified")
+
+    assert read_bounded(tmp_path, "proof.txt", 1024) == b"verified"
+    directories = [
+        access for access, options in requested if options & reader.FILE_DIRECTORY_FILE
+    ]
+    assert directories
+    assert all(
+        access == reader.FILE_READ_ATTRIBUTES | reader.SYNCHRONIZE
+        for access in directories
+    )
