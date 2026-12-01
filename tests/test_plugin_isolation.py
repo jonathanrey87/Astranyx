@@ -371,3 +371,49 @@ def test_windows_signing_uses_validated_key_after_directory_swap(tmp_path, monke
     signed = sign_manifest(plugin, original_private, "publisher")
     assert attempts == ["blocked"]
     verify_signature(signed, original_keyring)
+
+
+def test_verified_plugin_snapshot_executes_hashed_entrypoint_bytes(tmp_path):
+    from astranyx.plugin_runtime.isolation import _verified_plugin_snapshot
+
+    root = write_plugin(tmp_path)
+    manifest, plugin_root = PluginManifest.load(root)
+    expected = (root / manifest.entrypoint).read_bytes()
+
+    with _verified_plugin_snapshot(manifest, plugin_root) as snapshot:
+        staged = snapshot / manifest.entrypoint
+        assert staged.read_bytes() == expected
+        assert hashlib.sha256(staged.read_bytes()).hexdigest() == manifest.entrypoint_sha256
+        assert staged.stat().st_mode & 0o111
+        # Mutating the source after staging cannot change the staged code.
+        (root / manifest.entrypoint).write_text("raise RuntimeError('swapped')")
+        assert staged.read_bytes() == expected
+
+
+def test_verified_plugin_snapshot_rejects_entrypoint_swap_before_staging(tmp_path):
+    from astranyx.plugin_runtime.isolation import _verified_plugin_snapshot
+
+    root = write_plugin(tmp_path)
+    manifest, plugin_root = PluginManifest.load(root)
+    (root / manifest.entrypoint).write_text("print('attacker')")
+    with pytest.raises(PluginError, match="changed after manifest validation"):
+        with _verified_plugin_snapshot(manifest, plugin_root):
+            pytest.fail("unverified entrypoint snapshot must not be yielded")
+
+
+def test_verified_plugin_snapshot_rejects_symlinked_entrypoint(tmp_path):
+    from astranyx.plugin_runtime.isolation import _verified_plugin_snapshot
+
+    root = write_plugin(tmp_path)
+    manifest, plugin_root = PluginManifest.load(root)
+    source = root / manifest.entrypoint
+    replacement = tmp_path / "replacement.py"
+    replacement.write_bytes(source.read_bytes())
+    source.unlink()
+    try:
+        source.symlink_to(replacement)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation is unavailable")
+    with pytest.raises(PluginError, match="symlink"):
+        with _verified_plugin_snapshot(manifest, plugin_root):
+            pytest.fail("symlinked entrypoint must not be staged")
