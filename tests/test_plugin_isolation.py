@@ -436,7 +436,11 @@ def test_verified_plugin_snapshot_accepts_read_only_entrypoint(tmp_path):
     with _verified_plugin_snapshot(manifest, plugin_root) as snapshot:
         staged = snapshot / manifest.entrypoint
         assert staged.read_bytes() == source.read_bytes()
-        assert staged.stat().st_mode & 0o777 == 0o500
+        if os.name == "nt":
+            # Windows exposes read-only state but does not preserve POSIX execute bits.
+            assert staged.stat().st_mode & 0o222 == 0
+        else:
+            assert staged.stat().st_mode & 0o777 == 0o500
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX openat/O_NOFOLLOW race regression")
