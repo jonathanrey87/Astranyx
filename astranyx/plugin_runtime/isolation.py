@@ -540,9 +540,7 @@ def _copy_plugin_tree_no_follow(source: Path, destination: Path) -> None:
         return
 
     directory_flags = (
-        os.O_RDONLY
-        | getattr(os, "O_DIRECTORY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
+        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     )
     try:
         root_fd = os.open(source, directory_flags)
@@ -654,10 +652,7 @@ def _verified_plugin_snapshot(manifest: PluginManifest, plugin_root: Path):
                 staged.unlink()
             staged_fd = os.open(
                 staged,
-                os.O_CREAT
-                | os.O_EXCL
-                | os.O_WRONLY
-                | getattr(os, "O_BINARY", 0),
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0),
                 0o600,
             )
             try:
