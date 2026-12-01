@@ -468,10 +468,9 @@ def _verified_plugin_snapshot(
             current = snapshot
             for component in relative_parent.parts:
                 current = current / component
-                if current.is_symlink():
+                if current.is_symlink() or (current.exists() and not current.is_dir()):
                     current.unlink()
                     current.mkdir()
-                elif current.exists() and not current.is_dir():
                     current.unlink()
                     current.mkdir()
                 elif not current.exists():
