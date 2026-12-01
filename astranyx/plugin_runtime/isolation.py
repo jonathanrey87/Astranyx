@@ -633,53 +633,54 @@ class IsolatedPluginRunner:
         readiness = self.doctor()
         if not readiness["ready"]:
             raise PluginError(f"isolation backend unavailable: {readiness['reason']}")
-        command, invocation = self.build_command(manifest, root, inputs or [], output)
-        command = self._limited_command(command, manifest)
-        try:
-            request = json.dumps(
-                {**invocation, "parameters": parameters or {}}, separators=(",", ":")
-            ).encode()
-        except (TypeError, ValueError) as exc:
-            raise PluginError("plugin parameters must be JSON-serializable") from exc
-        if len(request) > 1_048_576:
-            raise PluginError("plugin invocation exceeds 1 MiB")
-        with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        with _verified_plugin_snapshot(manifest, root) as execution_root:
+                command, invocation = self.build_command(manifest, execution_root, inputs or [], output)
+            command = self._limited_command(command, manifest)
             try:
-                process = subprocess.Popen(
-                    command,
-                    stdin=subprocess.PIPE,
-                    stdout=stdout,
-                    stderr=stderr,
-                    env={},
+                request = json.dumps(
+                    {**invocation, "parameters": parameters or {}}, separators=(",", ":")
+                ).encode()
+            except (TypeError, ValueError) as exc:
+                raise PluginError("plugin parameters must be JSON-serializable") from exc
+            if len(request) > 1_048_576:
+                raise PluginError("plugin invocation exceeds 1 MiB")
+            with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+                try:
+                    process = subprocess.Popen(
+                        command,
+                        stdin=subprocess.PIPE,
+                        stdout=stdout,
+                        stderr=stderr,
+                        env={},
+                    )
+                    process.communicate(request, timeout=manifest.timeout_seconds)
+                except subprocess.TimeoutExpired as exc:
+                    process.kill()
+                    process.wait()
+                    raise PluginError("plugin execution timed out") from exc
+                except OSError as exc:
+                    raise PluginError(f"unable to start isolated plugin: {exc}") from exc
+                stdout.seek(0, os.SEEK_END)
+                stdout_size = stdout.tell()
+                stderr.seek(0, os.SEEK_END)
+                stderr_size = stderr.tell()
+                if (
+                    stdout_size > manifest.max_output_bytes
+                    or stderr_size > manifest.max_output_bytes
+                ):
+                    raise PluginError("plugin output exceeded its declared limit")
+                stdout.seek(0)
+                stderr.seek(0)
+                output_text = stdout.read().decode("utf-8", errors="replace")
+                error_text = stderr.read().decode("utf-8", errors="replace")
+            if process.returncode != 0:
+                raise PluginError(
+                    f"plugin exited with status {process.returncode}: {error_text[:1000]}"
                 )
-                process.communicate(request, timeout=manifest.timeout_seconds)
-            except subprocess.TimeoutExpired as exc:
-                process.kill()
-                process.wait()
-                raise PluginError("plugin execution timed out") from exc
-            except OSError as exc:
-                raise PluginError(f"unable to start isolated plugin: {exc}") from exc
-            stdout.seek(0, os.SEEK_END)
-            stdout_size = stdout.tell()
-            stderr.seek(0, os.SEEK_END)
-            stderr_size = stderr.tell()
-            if (
-                stdout_size > manifest.max_output_bytes
-                or stderr_size > manifest.max_output_bytes
-            ):
-                raise PluginError("plugin output exceeded its declared limit")
-            stdout.seek(0)
-            stderr.seek(0)
-            output_text = stdout.read().decode("utf-8", errors="replace")
-            error_text = stderr.read().decode("utf-8", errors="replace")
-        if process.returncode != 0:
-            raise PluginError(
-                f"plugin exited with status {process.returncode}: {error_text[:1000]}"
-            )
-        try:
-            result = json.loads(output_text)
-        except json.JSONDecodeError as exc:
-            raise PluginError("plugin stdout must contain one JSON document") from exc
-        if not isinstance(result, dict):
-            raise PluginError("plugin result must be a JSON object")
-        return {"plugin": manifest.name, "version": manifest.version, "result": result}
+            try:
+                result = json.loads(output_text)
+            except json.JSONDecodeError as exc:
+                raise PluginError("plugin stdout must contain one JSON document") from exc
+            if not isinstance(result, dict):
+                raise PluginError("plugin result must be a JSON object")
+            return {"plugin": manifest.name, "version": manifest.version, "result": result}
