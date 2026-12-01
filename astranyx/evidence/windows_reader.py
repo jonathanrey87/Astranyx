@@ -137,11 +137,7 @@ def _open_nt(
         | FILE_OPEN_REPARSE_POINT
         | (FILE_DIRECTORY_FILE if directory else FILE_NON_DIRECTORY_FILE)
     )
-    access = (
-        (0 if directory else FILE_READ_DATA)
-        | FILE_READ_ATTRIBUTES
-        | SYNCHRONIZE
-    )
+    access = (0 if directory else FILE_READ_DATA) | FILE_READ_ATTRIBUTES | SYNCHRONIZE
     status = _NtCreateFile(
         ctypes.byref(result),
         access,
