@@ -92,8 +92,10 @@ def verify_runtime(wheel, site):
 
         name = path.relative_to(site).as_posix()
 
-        if "__pycache__" in path.parts and path.suffix == ".pyc":
-            continue
+        require(
+            path.suffix.lower() != ".pyc",
+            f"Unverified executable bytecode: {name}",
+        )
 
         require(name in expected, f"Unexpected installed file: {name}")
 
