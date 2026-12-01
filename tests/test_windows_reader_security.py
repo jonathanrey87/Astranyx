@@ -1,4 +1,5 @@
 import os
+import subprocess
 
 import pytest
 
@@ -102,3 +103,39 @@ def test_directory_open_does_not_request_list_access(tmp_path, monkeypatch):
         access == reader.FILE_READ_ATTRIBUTES | reader.SYNCHRONIZE
         for access in directories
     )
+
+
+def test_native_directory_without_listing_permission(tmp_path):
+    import csv
+
+    ancestor = tmp_path / "restricted"
+    root = ancestor / "evidence"
+    root.mkdir(parents=True)
+    (root / "proof.txt").write_bytes(b"verified")
+
+    identity = subprocess.check_output(
+        ["whoami", "/user", "/fo", "csv", "/nh"], text=True
+    )
+    sid = next(csv.reader(identity.splitlines()))[1]
+    trustee = f"*{sid}"
+
+    # Apply a non-inheriting deny ACE only to this disposable ancestor.
+    # RD maps to FILE_LIST_DIRECTORY for directories.
+    subprocess.run(
+        ["icacls", str(ancestor), "/deny", f"{trustee}:(RD)"],
+        check=True,
+        capture_output=True,
+    )
+    try:
+        with pytest.raises(PermissionError):
+            os.listdir(ancestor)
+
+        assert read_bounded(root, "proof.txt", 1024) == b"verified"
+    finally:
+        subprocess.run(
+            ["icacls", str(ancestor), "/remove:d", trustee],
+            check=True,
+            capture_output=True,
+        )
+
+    assert "evidence" in os.listdir(ancestor)
