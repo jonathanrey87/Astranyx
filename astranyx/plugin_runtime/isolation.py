@@ -425,14 +425,124 @@ def sign_manifest(
     return PluginManifest.load(root)[0]
 
 
+def _copy_plugin_tree_no_follow(source: Path, destination: Path) -> None:
+    """Copy regular plugin files without following source symlinks.
+
+    On POSIX, directory descriptors anchor every lookup so a concurrent
+    rename or symlink substitution cannot redirect traversal outside the
+    opened plugin tree. Symlinks and special files are rejected.
+    """
+    if os.name == "nt":
+        # Windows does not expose openat/dir_fd traversal. Fail closed on
+        # reparse points and verify the opened file object before copying.
+        def copy_windows(source_dir: Path, destination_dir: Path) -> None:
+            try:
+                entries = list(os.scandir(source_dir))
+            except OSError as exc:
+                raise PluginError("unable to inspect plugin source tree safely") from exc
+            for entry in entries:
+                source_path = source_dir / entry.name
+                target_path = destination_dir / entry.name
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                    attributes = getattr(info, "st_file_attributes", 0)
+                    if entry.is_symlink() or attributes & 0x400:
+                        raise PluginError("plugin tree must not contain symlinks or reparse points")
+                    if stat.S_ISDIR(info.st_mode):
+                        target_path.mkdir()
+                        copy_windows(source_path, target_path)
+                    elif stat.S_ISREG(info.st_mode):
+                        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+                        descriptor = os.open(source_path, flags)
+                        try:
+                            opened = os.fstat(descriptor)
+                            if not stat.S_ISREG(opened.st_mode):
+                                raise PluginError("plugin source changed during snapshot")
+                            with os.fdopen(descriptor, "rb", closefd=False) as stream:
+                                content = stream.read()
+                        finally:
+                            os.close(descriptor)
+                        target_path.write_bytes(content)
+                        os.chmod(target_path, 0o600)
+                    else:
+                        raise PluginError("plugin tree contains an unsupported file type")
+                except PluginError:
+                    raise
+                except OSError as exc:
+                    raise PluginError("unable to copy plugin source safely") from exc
+
+        copy_windows(source, destination)
+        return
+
+    directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        root_fd = os.open(source, directory_flags)
+    except OSError as exc:
+        raise PluginError("plugin root must be a regular non-symlink directory") from exc
+
+    def copy_directory(source_fd: int, target_dir: Path) -> None:
+        try:
+            with os.scandir(source_fd) as entries:
+                names = [entry.name for entry in entries]
+            for name in names:
+                try:
+                    info = os.stat(name, dir_fd=source_fd, follow_symlinks=False)
+                    if stat.S_ISLNK(info.st_mode):
+                        raise PluginError("plugin tree must not contain symlinks")
+                    target = target_dir / name
+                    if stat.S_ISDIR(info.st_mode):
+                        child_fd = os.open(name, directory_flags, dir_fd=source_fd)
+                        try:
+                            opened = os.fstat(child_fd)
+                            if not stat.S_ISDIR(opened.st_mode):
+                                raise PluginError("plugin directory changed during snapshot")
+                            target.mkdir()
+                            copy_directory(child_fd, target)
+                        finally:
+                            os.close(child_fd)
+                    elif stat.S_ISREG(info.st_mode):
+                        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                        file_fd = os.open(name, flags, dir_fd=source_fd)
+                        try:
+                            opened = os.fstat(file_fd)
+                            if not stat.S_ISREG(opened.st_mode):
+                                raise PluginError("plugin file changed during snapshot")
+                            with os.fdopen(file_fd, "rb", closefd=False) as stream:
+                                content = stream.read()
+                        finally:
+                            os.close(file_fd)
+                        target_fd = os.open(
+                            target,
+                            os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                            0o600,
+                        )
+                        try:
+                            view = memoryview(content)
+                            while view:
+                                written = os.write(target_fd, view)
+                                if written <= 0:
+                                    raise PluginError("snapshot write made no progress")
+                                view = view[written:]
+                        finally:
+                            os.close(target_fd)
+                    else:
+                        raise PluginError("plugin tree contains an unsupported file type")
+                except PluginError:
+                    raise
+                except OSError as exc:
+                    raise PluginError("plugin source changed or could not be copied safely") from exc
+        except OSError as exc:
+            raise PluginError("unable to enumerate plugin source safely") from exc
+
+    try:
+        copy_directory(root_fd, destination)
+    finally:
+        os.close(root_fd)
+
+
 @contextmanager
 def _verified_plugin_snapshot(manifest: PluginManifest, plugin_root: Path):
-    """Stage a private plugin tree whose entrypoint matches the signed digest.
-
-    The source entrypoint is read once from an opened file handle. The exact
-    bytes hashed are written into a private snapshot and that snapshot—not the
-    mutable source tree—is mounted for execution.
-    """
+    """Stage a private plugin tree and execute the exact verified entrypoint."""
     source = plugin_root / manifest.entrypoint
     try:
         if source.is_symlink():
@@ -458,23 +568,31 @@ def _verified_plugin_snapshot(manifest: PluginManifest, plugin_root: Path):
     with tempfile.TemporaryDirectory(prefix="astranyx-plugin-") as temporary:
         snapshot = Path(temporary) / "plugin"
         try:
-            shutil.copytree(plugin_root, snapshot, symlinks=True)
+            snapshot.mkdir(mode=0o700)
+            _copy_plugin_tree_no_follow(plugin_root, snapshot)
             staged = snapshot / manifest.entrypoint
-            # Do not permit copied symlinked parent components to redirect the
-            # verified entrypoint outside the private snapshot.
-            relative_parent = Path(manifest.entrypoint).parent
-            current = snapshot
-            for component in relative_parent.parts:
-                current = current / component
-                if current.is_symlink() or (current.exists() and not current.is_dir()):
-                    current.unlink()
-                    current.mkdir()
-                elif not current.exists():
-                    current.mkdir()
-            if staged.is_symlink():
+            # Recreate rather than rewrite the copied file: source permissions
+            # may be read-only, and the snapshot must end with a fixed mode.
+            if staged.exists() or staged.is_symlink():
                 staged.unlink()
-            staged.write_bytes(content)
+            staged_fd = os.open(
+                staged,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                0o600,
+            )
+            try:
+                view = memoryview(content)
+                while view:
+                    written = os.write(staged_fd, view)
+                    if written <= 0:
+                        raise PluginError("verified entrypoint write made no progress")
+                    view = view[written:]
+                os.fsync(staged_fd)
+            finally:
+                os.close(staged_fd)
             os.chmod(staged, 0o500)
+        except PluginError:
+            raise
         except (OSError, shutil.Error) as exc:
             raise PluginError("unable to create verified plugin snapshot") from exc
         yield snapshot
